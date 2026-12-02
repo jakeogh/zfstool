@@ -662,7 +662,9 @@ def take_lock() -> None | int:
     """The run lock, held until the process exits; None when an earlier run
     still holds it. A first send of a whole machine outlasts the hour
     between runs, and two zfs-autobackup runs of one job snapshot, send and
-    thin over each other."""
+    thin over each other. The holder writes its pid, its start time and the
+    lock's dev:inode as /proc/locks prints them; the prompt shows a run as
+    going exactly while /proc/locks has that pid holding that inode."""
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     descriptor = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -670,8 +672,10 @@ def take_lock() -> None | int:
     except BlockingIOError:
         os.close(descriptor)
         return None
+    status = os.fstat(descriptor)
+    inode = f"{os.major(status.st_dev):02x}:{os.minor(status.st_dev):02x}:{status.st_ino}"
     os.ftruncate(descriptor, 0)
-    os.write(descriptor, f"{os.getpid()} {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode())
+    os.write(descriptor, f"{os.getpid()} {int(time.time())} {inode}\n".encode())
     return descriptor
 
 
@@ -787,7 +791,9 @@ def run(ctx: click.Context, *, backup_name: None | str, test: bool, verbose_inf:
         # which is expected of a first send; a run that never finishes stops
         # updating STATE, and the backup's age in the prompt keeps growing.
         if interactive:
-            raise click.ClickException(f"an earlier run still holds {LOCK}: {LOCK.read_text(encoding='utf8').strip()}")
+            pid, since, _ = LOCK.read_text(encoding="utf8").split()
+            started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(since)))
+            raise click.ClickException(f"an earlier run, pid {pid} since {started}, still holds {LOCK}")
         return
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
