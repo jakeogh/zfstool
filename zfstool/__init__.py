@@ -25,9 +25,12 @@ from .autobackup import thin as thin
 from .autobackup import verify as verify
 from .autobackup import write_state as write_state
 from .zfstool import RAID_LIST as RAID_LIST
+from .zfstool import SCRATCH_DATASET as SCRATCH_DATASET
+from .zfstool import create_root_scratch_datasets as create_root_scratch_datasets
 from .zfstool import create_zfs_filesystem as create_zfs_filesystem
 from .zfstool import create_zfs_filesystem_snapshot as create_zfs_filesystem_snapshot
 from .zfstool import create_zfs_pool as create_zfs_pool
+from .zfstool import mount_root_pool as mount_root_pool
 from .zfstool import write_zfs_root_filesystem_on_devices as write_zfs_root_filesystem_on_devices
 from .zfstool import zfs_check_mountpoints as zfs_check_mountpoints
 from .zfstool import zfs_destroy_recursive as zfs_destroy_recursive

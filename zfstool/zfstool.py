@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 
+import os
+import stat
 from pathlib import Path
 from signal import SIG_DFL
 from signal import SIGPIPE
@@ -19,6 +21,7 @@ from devicetool import path_is_block_special
 from eprint import eprint
 from itertool import grouper
 from mounttool import block_special_path_is_mounted
+from mounttool import path_is_mounted
 from timestamptool import get_timestamp
 
 from .autobackup import autobackup_cli
@@ -47,6 +50,166 @@ RAID_LIST = [
     "raidz50",
     "raidz60",
 ]
+
+ROOT_DATASET = "ROOT/gentoo"
+# rebuilt or refetched on demand: outside the boot environment, and kept out
+# of backups by autobackup:<job>=false on this container
+SCRATCH_DATASET = "scratch"
+SCRATCH_DATASETS: tuple[tuple[str, Path, tuple[str, ...]], ...] = (
+    ("portage", Path("/var/tmp/portage"), ()),
+    # tarballs, nearly all compressed already, written once and read whole
+    ("distfiles", Path("/var/cache/distfiles"), ("recordsize=1M",)),
+)
+
+# -R alone sets cachefile=none; named explicitly, the cache is written where
+# the installed system expects it too, so the caller can copy the file
+# across once the target tree exists
+ROOT_POOL_PROPERTIES = ("autotrim=on", "cachefile=/etc/zfs/zpool.cache")
+# lz4 and fletcher4 for speed: under zfs's block rules, on binaries,
+# libraries, objects, headers and source, zstd-3 took 3.4x lz4's cpu to
+# write and 2.8x to read back for 20% less space, and blake3's collision
+# resistance serves only dedup and nopwrite. Defaults are set here anyway:
+# zfs-autobackup sends with -p, so the pool root's local values travel to
+# its backup copies, which would otherwise inherit from the backup host.
+ROOT_FS_PROPERTIES = (
+    "mountpoint=none",
+    "atime=off",
+    "compression=lz4",
+    "checksum=fletcher4",
+    "xattr=sa",
+    "acltype=posixacl",
+    "copies=1",
+    "dedup=off",
+    "sharenfs=off",
+    "sharesmb=off",
+    "utf8only=off",
+)
+DATA_POOL_PROPERTIES = ("listsnapshots=on",)
+DATA_FS_PROPERTIES = (
+    "mountpoint=none",
+    "atime=off",
+    "compression=zstd",
+    "copies=1",
+    "xattr=off",
+    "sharenfs=off",
+    "sharesmb=off",
+    "dedup=off",
+    "utf8only=off",
+    "setuid=off",
+)
+DATA_ENCRYPTION_PROPERTIES = (
+    "encryption=aes-256-gcm",
+    "keyformat=passphrase",
+    # zpool create prompts for the passphrase itself
+    "keylocation=prompt",
+    "pbkdf2iters=560000",
+    "checksum=blake3",
+)
+
+
+def root_dataset(pool_name: str) -> str:
+    return f"{pool_name}/{ROOT_DATASET}"
+
+
+def vdev_layout(devices: tuple[Path, ...], *, raid: str, raid_group_size: int) -> list[str]:
+    assert raid_group_size >= 1
+    assert len(devices) >= raid_group_size
+    if len(devices) == 1:
+        assert raid == "disk"
+        return [devices[0].as_posix()]
+    assert raid in {"mirror", "raidz3"}
+    assert raid_group_size >= 2
+    if raid == "raidz3":
+        assert len(devices) % 2 == 0
+    if len(devices) == 2:
+        assert raid == "mirror"
+        return ["mirror", *(_device.as_posix() for _device in devices)]
+    if raid_group_size == 2:  # striped mirror raid10
+        assert raid == "mirror"
+        assert len(devices) % 2 == 0
+        vdev: list[str] = []
+        for pair in grouper(devices, 2):
+            vdev += ["mirror", *(_device.as_posix() for _device in pair)]
+        return vdev
+    if raid_group_size == 4:
+        raise NotImplementedError("raid_group_size=4: undecided between a 4x mirror and a 2x2 mirror")
+    if raid_group_size in {8, 16}:
+        return [raid, *(_device.as_posix() for _device in devices)]
+    if raid != "mirror":
+        raise ValueError(f"unknown mode: raid={raid} raid_group_size={raid_group_size}")
+    return ["mirror", *(_device.as_posix() for _device in devices)]
+
+
+def _assert_vdev_devices(devices: tuple[Path, ...]) -> None:
+    for device in devices:
+        assert path_is_block_special(device, symlink_ok=True), f"{device} is not a block device"
+        assert not block_special_path_is_mounted(device), f"{device} is mounted"
+
+
+def zpool_create(
+    *,
+    pool_name: str,
+    vdev: list[str],
+    ashift: None | int,
+    pool_properties: tuple[str, ...],
+    fs_properties: tuple[str, ...],
+    force: bool,
+    altroot: None | Path,
+    simulate: bool,
+) -> None:
+    # no feature@ options: without -d, zpool create enables every feature
+    # the module supports
+    assert len(pool_name) > 2
+    args = ["create"]
+    if force:
+        args.append("-f")
+    if ashift is not None:
+        assert 9 <= ashift <= 16
+        eprint(f"using block size: {1 << ashift} (ashift={ashift})")
+        args += ["-o", f"ashift={ashift}"]
+    for prop in pool_properties:
+        args += ["-o", prop]
+    for prop in fs_properties:
+        args += ["-O", prop]
+    if altroot is not None:
+        args += ["-R", altroot.as_posix()]
+    args += [pool_name, *vdev]
+    icp(args)
+    if simulate:
+        return
+    # https://raw.githubusercontent.com/ryao/zfs-overlay/master/zfs-install
+    hs.Command("modprobe")("zfs")
+    _zpool(*args, _fg=True)
+
+
+def create_root_scratch_datasets(*, pool_name: str, mount_point: Path) -> None:
+    """The root pool's scratch datasets, mounted under mount_point, the
+    pool's altroot. Each takes over the directory at its mountpoint, keeping
+    its owner and mode. The stage3 unpack requires an empty root, so these
+    are made after it."""
+    container = f"{pool_name}/{SCRATCH_DATASET}"
+    _zfs("create", "-o", "canmount=off", "-o", "mountpoint=none", container, _fg=True)
+    for name, mountpoint, properties in SCRATCH_DATASETS:
+        dataset = f"{container}/{name}"
+        directory = mount_point / mountpoint.relative_to("/")
+        covered = directory.stat() if directory.exists() else None
+        if covered is not None:
+            assert not any(directory.iterdir()), f"{directory} is not empty; {dataset} would hide it"
+        options = [_arg for _prop in properties for _arg in ("-o", _prop)]
+        _zfs("create", "-o", f"mountpoint={mountpoint.as_posix()}", *options, dataset, _fg=True)
+        assert path_is_mounted(directory), f"{dataset} is not mounted at {directory}"
+        if covered is not None:
+            os.chown(directory, covered.st_uid, covered.st_gid)
+            os.chmod(directory, stat.S_IMODE(covered.st_mode))
+        eprint(f"zfs scratch: {dataset} mounted at {directory.as_posix()}")
+
+
+def mount_root_pool(pool_name: str) -> None:
+    """Mount an imported root pool under its altroot: the boot environment
+    first, since the scratch datasets mount inside it."""
+    _zfs("mount", root_dataset(pool_name), _fg=True)
+    for name, _mountpoint, _properties in SCRATCH_DATASETS:
+        _zfs("mount", f"{pool_name}/{SCRATCH_DATASET}/{name}", _fg=True)
 
 
 def zpool_is_imported(zpool: str) -> bool:
@@ -184,7 +347,8 @@ def write_zfs_root_filesystem_on_devices(
     here mounts beneath it now and at its stated mountpoint once the
     installed system boots. The devices are the vdevs, whole disks or
     partitions alike; on a disk that also carries the boot partitions they
-    are partitions.
+    are partitions. The scratch datasets follow the stage3 unpack, from
+    create_root_scratch_datasets.
     """
     tty, verbose = tvic(
         ctx=ctx,
@@ -193,95 +357,27 @@ def write_zfs_root_filesystem_on_devices(
         ic=ic,
     )
     devices = tuple(Path(_device) for _device in devices)
-    assert 9 <= ashift <= 16
-    eprint(f"using block size: {1 << ashift} (ashift={ashift})")
-
-    # https://raw.githubusercontent.com/ryao/zfs-overlay/master/zfs-install
-    hs.Command("modprobe")("zfs")
-
-    for device in devices:
-        assert path_is_block_special(device, symlink_ok=True)
-        assert not block_special_path_is_mounted(device)
-
-    assert len(devices) >= raid_group_size
-    assert len(pool_name) > 2
-
-    vdev: list[str] = []
-    if len(devices) == 1:
-        assert raid == "disk"
-        vdev = [devices[0].as_posix()]
-    elif len(devices) == 2:
-        assert raid == "mirror"
-        vdev = ["mirror", devices[0].as_posix(), devices[1].as_posix()]
-    else:  # striped mirror raid10
-        assert raid == "mirror"
-        assert len(devices) % 2 == 0
-        for group in grouper(devices, raid_group_size):
-            vdev.append("mirror")
-            vdev.extend(Path(_).as_posix() for _ in group)
-            eprint("vdev:", vdev)
-    assert vdev
-
-    zpool_create_args = ["create", "-f"]
-    for feature in (
-        "async_destroy",
-        "blake3",
-        "block_cloning",
-        "bookmarks",
-        "bookmark_v2",
-        "bookmark_written",
-        "device_rebuild",
-        "embedded_data",
-        "empty_bpobj",
-        "enabled_txg",
-        "encryption",
-        "extensible_dataset",
-        "head_errlog",
-        "spacemap_histogram",
-        "spacemap_v2",
-        "zpool_checkpoint",
-        "zstd_compress",
-    ):
-        zpool_create_args += ["-o", f"feature@{feature}=enabled"]
-    zpool_create_args += ["-o", f"ashift={ashift}"]
-    # -R alone sets cachefile=none; named explicitly, the cache is written
-    # where the installed system expects it too, so the caller can copy the
-    # file across once the target tree exists
-    zpool_create_args += ["-o", "cachefile=/etc/zfs/zpool.cache"]
-    for prop in (
-        "atime=off",
-        "compression=zstd",
-        "copies=1",
-        "xattr=sa",
-        "acltype=posixacl",
-        "sharesmb=off",
-        "sharenfs=off",
-        "checksum=blake3",
-        "dedup=off",
-        "utf8only=off",
-    ):
-        zpool_create_args += ["-O", prop]
-    zpool_create_args += ["-m", "none", "-R", mount_point.as_posix(), pool_name]
-    zpool_create_args += vdev
-
-    icp(zpool_create_args)
-    _zpool(*zpool_create_args, _fg=True)
+    _assert_vdev_devices(devices)
+    zpool_create(
+        pool_name=pool_name,
+        vdev=vdev_layout(devices, raid=raid, raid_group_size=raid_group_size),
+        ashift=ashift,
+        pool_properties=ROOT_POOL_PROPERTIES,
+        fs_properties=ROOT_FS_PROPERTIES,
+        force=force,
+        altroot=mount_point,
+        simulate=False,
+    )
 
     # canmount=noauto: the initramfs mounts the boot dataset, so zfs mount -a
     # at boot leaves it alone, and so does the altroot import here until it
     # is mounted by name
-    root_dataset = f"{pool_name}/ROOT/gentoo"
-    _zfs("create", "-o", "mountpoint=none", f"{pool_name}/ROOT", _fg=True)
-    _zfs(
-        "create",
-        "-o", "mountpoint=/",
-        "-o", "canmount=noauto",
-        root_dataset,
-        _fg=True,
-    )
-    _zpool("set", f"bootfs={root_dataset}", pool_name, _fg=True)
-    _zfs("mount", root_dataset, _fg=True)
-    eprint(f"zfs root: {root_dataset} mounted at {mount_point.as_posix()}")
+    root = root_dataset(pool_name)
+    _zfs("create", "-o", "mountpoint=none", root.rpartition("/")[0], _fg=True)
+    _zfs("create", "-o", "mountpoint=/", "-o", "canmount=noauto", root, _fg=True)
+    _zpool("set", f"bootfs={root}", pool_name, _fg=True)
+    _zfs("mount", root, _fg=True)
+    eprint(f"zfs root: {root} mounted at {mount_point.as_posix()}")
 
 
 @cli.command()
@@ -347,130 +443,29 @@ def create_zfs_pool(
 
     _devices: tuple[Path, ...] = tuple(Path(_device) for _device in devices)
 
-    if ashift:
-        assert 9 <= ashift <= 16
-        eprint(f"using block size: {1 << ashift} (ashift={ashift})")
-
     if simulate:
         skip_checks = True
 
-    # https://raw.githubusercontent.com/ryao/zfs-overlay/master/zfs-install
-    hs.Command("modprobe")("zfs")
-
     for device in _devices:
-        if not skip_checks:
-            assert path_is_block_special(device, symlink_ok=True)
-            assert not block_special_path_is_mounted(device)
-        if not (
-            device.name.startswith("nvme")
-            or device.name.startswith("mmcblk")
-            or device.name.startswith("wwn-")
-        ):
+        if not device.name.startswith(("nvme", "mmcblk", "wwn-")):
             assert not device.name[-1].isdigit()
 
     if not skip_checks:
+        _assert_vdev_devices(_devices)
         first_device_size = get_block_device_size(_devices[0])
         for device in _devices:
             assert get_block_device_size(device) == first_device_size
 
-    assert raid_group_size >= 1
-    assert len(_devices) >= raid_group_size
-    assert len(pool_name) > 2
-
-    vdev: list[str] = []
-    if len(_devices) == 1:
-        assert raid == "disk"
-        vdev = [_devices[0].as_posix()]
-    if len(_devices) > 1:
-        if raid == "raidz3":
-            assert len(_devices) % 2 == 0
-        assert raid in {"mirror", "raidz3"}
-        assert raid_group_size >= 2
-    if len(_devices) == 2:
-        assert raid == "mirror"
-        vdev = ["mirror", _devices[0].as_posix(), _devices[1].as_posix()]
-    if len(_devices) > 2:
-        if raid_group_size == 2:  # striped mirror raid10
-            for pair in grouper(_devices, 2):
-                vdev.append("mirror")
-                vdev.extend(Path(_).as_posix() for _ in pair)
-                eprint("vdev:", vdev)
-        elif raid_group_size == 4:
-            raise NotImplementedError(
-                "raid_group_size=4: undecided between a 4x mirror and a 2x2 mirror"
-            )
-        elif raid_group_size in {8, 16}:
-            assert raid in {"raidz3", "mirror"}
-            vdev = [raid] + [device.as_posix() for device in _devices]
-            eprint("vdev:", vdev)
-        else:
-            if raid != "mirror":
-                raise ValueError(
-                    f"unknown mode: raid={raid} raid_group_size={raid_group_size}"
-                )
-            vdev = ["mirror"] + [device.as_posix() for device in _devices]
-            eprint("vdev:", vdev)
-    assert vdev
-
-    zpool_create_args = ["create"]
-    for feature in (
-        "async_destroy",
-        "blake3",
-        "block_cloning",
-        "bookmarks",
-        "bookmark_v2",
-        "device_rebuild",
-        "embedded_data",
-        "empty_bpobj",
-        "enabled_txg",
-        "extensible_dataset",
-        "head_errlog",
-        "spacemap_histogram",
-        "spacemap_v2",
-        "zpool_checkpoint",
-        "large_dnode",
-        "large_blocks",
-        "zstd_compress",
-    ):
-        zpool_create_args += ["-o", f"feature@{feature}=enabled"]
-    if ashift:
-        zpool_create_args += ["-o", f"ashift={ashift}"]
-    zpool_create_args += ["-o", "listsnapshots=on"]
-
-    if encrypt:
-        zpool_create_args += ["-o", "feature@encryption=enabled"]
-        # keylocation=prompt: zpool create prompts for the passphrase itself
-        for prop in (
-            "encryption=aes-256-gcm",
-            "keyformat=passphrase",
-            "keylocation=prompt",
-            "pbkdf2iters=560000",
-            "checksum=blake3",
-        ):
-            zpool_create_args += ["-O", prop]
-    else:
-        zpool_create_args += ["-O", "checksum=fletcher4"]
-
-    for prop in (
-        "atime=off",
-        "compression=zstd",
-        "copies=1",
-        "xattr=off",
-        "sharesmb=off",
-        "sharenfs=off",
-        "dedup=off",
-        "utf8only=off",
-        "mountpoint=none",
-        "setuid=off",
-    ):
-        zpool_create_args += ["-O", prop]
-
-    zpool_create_args.append(pool_name)
-    zpool_create_args += vdev
-
-    icp(zpool_create_args)
-    if not simulate:
-        _zpool(*zpool_create_args, _fg=True)
+    zpool_create(
+        pool_name=pool_name,
+        vdev=vdev_layout(_devices, raid=raid, raid_group_size=raid_group_size),
+        ashift=ashift,
+        pool_properties=DATA_POOL_PROPERTIES,
+        fs_properties=DATA_FS_PROPERTIES + (DATA_ENCRYPTION_PROPERTIES if encrypt else ("checksum=fletcher4",)),
+        force=force,
+        altroot=None,
+        simulate=simulate,
+    )
 
 
 @cli.command()
