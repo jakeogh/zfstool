@@ -17,13 +17,13 @@ machine.
 STATE holds, for the shell prompt, the time up to which every selected
 dataset is on its target, from this machine alone: the target need not be
 up, nor reachable, for it to be right. zfs-autobackup holds a snapshot as
-the job's zfs_autobackup:<job> only once the target has it, so a dataset is
-backed up as of its newest held snapshot's creation, or as of the moment of
-reading when that snapshot is its newest and nothing has been written since.
+the job's zfs_autobackup:<job> only once the target has it, and every run
+snapshots every selected dataset, changed or not, so a dataset is backed up
+as of its newest held snapshot's creation: only an arrival moves that time.
 The oldest of those is recorded; 0 when a selected dataset has never
 arrived, or is selected by a job that does not exist; "-" when no job is
-configured. A run that sends nothing leaves the recorded time standing,
-which is still true: it only ever lags what is on the target.
+configured. A run that sends nothing, as when the target is down, leaves
+the recorded time standing, and the backup's age in the prompt grows.
 """
 
 import fcntl
@@ -63,11 +63,16 @@ DESTRUCTIVE_OPTIONS = frozenset({"--force", "--destroy-incompatible", "--destroy
 NAMING_OPTIONS = frozenset({"--snapshot-format", "--property-format", "--hold-format"})
 # the holds are how zfstool knows what arrived without asking the target
 HOLD_OPTIONS = frozenset({"--no-holds"})
+# would leave a dataset nothing was written to without a snapshot to arrive,
+# and --allow-empty below overrides it without saying so
+SNAPSHOT_OPTIONS = frozenset({"--min-change"})
 # Passed on every run. A received dataset is never mounted on the target
 # host, where its mountpoint would land on that host's own tree, and a
 # dataset that is itself a received backup is never sent on, which keeps
-# what is selected here the same as what the checks below look at.
-ALWAYS_OPTIONS = ("--clear-mountpoint", "--exclude-received")
+# what is selected here the same as what the checks below look at. Every
+# dataset is snapshotted, changed or not, so that each run's arrival dates
+# all of them; see STATE.
+ALWAYS_OPTIONS = ("--clear-mountpoint", "--exclude-received", "--allow-empty")
 CRON_PATHS = (
     Path("/etc/crontab"),
     Path("/etc/cron.d"),
@@ -217,6 +222,11 @@ def load_config() -> Config:
             raise click.ClickException(
                 f"{path}: job {name}: {sorted(options & HOLD_OPTIONS)}: zfstool records when the "
                 f"last backup arrived from the holds zfs-autobackup puts on what the target has"
+            )
+        if options & SNAPSHOT_OPTIONS:
+            raise click.ClickException(
+                f"{path}: job {name}: {sorted(options & SNAPSHOT_OPTIONS)}: zfstool snapshots every "
+                f"dataset on every run, changed or not, so the newest snapshot to arrive dates each one"
             )
         if "/" not in entry["target"]:
             raise click.ClickException(f"{path}: job {name}: the target is a dataset below a pool, not a pool")
@@ -578,29 +588,18 @@ def backed_up_as_of(config: Config, mapping: dict[str, dict[str, tuple[str, str]
     pairs = selected_pairs(mapping)
     if not pairs or any(_name not in config.jobs for _, _name in pairs):
         return 0
-    now = int(time.time())
     index: dict[str, list[Snapshot]] = {}
-    written: dict[str, int] = {}
     for pool in sorted({_dataset.split("/")[0] for _dataset, _ in pairs}):
         index.update(snapshot_index(pool, None))
-        output = on_target(None, "zfs", "list", "-Hp", "-o", "name,written", "-t", "filesystem,volume", "-r", pool)
-        for line in output.splitlines():
-            if line:
-                name, value = line.split("\t")
-                written[name] = int(value) if value.isdigit() else -1
     held = [f"{_ds}@{_s.name}" for _ds, _ in pairs for _s in index.get(_ds, []) if _s.userrefs]
     holds = hold_tags(held, None) if held else {}
     times = []
     for dataset, name in pairs:
-        snapshots = index.get(dataset, [])
         tag = f"zfs_autobackup:{name}"
-        arrived = [_s for _s in snapshots if tag in holds.get(f"{dataset}@{_s.name}", [])]
+        arrived = [_s for _s in index.get(dataset, []) if tag in holds.get(f"{dataset}@{_s.name}", [])]
         if not arrived:
             return 0
-        # zfs-autobackup takes no snapshot of a dataset nothing was written
-        # to, so its newest held one can be old and still all there is
-        unchanged = snapshots[-1].name == arrived[-1].name and written.get(dataset) == 0
-        times.append(now if unchanged else arrived[-1].creation)
+        times.append(arrived[-1].creation)
     return min(times)
 
 
