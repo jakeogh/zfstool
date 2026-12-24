@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "zfstool"
-version = "1!0.0.1798151019"
+version = "1!0.0.1798151259"
 description = "Common functions for working with zfs"
 authors = [
     { name = "Justin Keogh", email = "github.com@v6y.net" },
@@ -18,8 +18,8 @@ dependencies = [
     "eprint @ git+https://github.com/jakeogh/eprint@9bab85ad76591b2d491a08b29b6b541918bb5453",
     "hs @ git+https://github.com/jakeogh/hs@38f44d64cc8d12c41c5e6b470c3313a7a37c6f57",
     "itertool @ git+https://github.com/jakeogh/itertool@c5b6c61f492f39f8a87a8970dcdb72cc64c132a0",
-    "mounttool @ git+https://github.com/jakeogh/mounttool@4f5324c91e2e74a907a76f5d2f1a8f4c1315755a",
-    "timestamptool @ git+https://github.com/jakeogh/timestamptool@bd7edfd4b437fbe510bd8b158a5221a78cfdb8e3",
+    "mounttool @ git+https://github.com/jakeogh/mounttool@004795c31c10401d946f1914fb9e6b77f30fb991",
+    "timestamptool @ git+https://github.com/jakeogh/timestamptool@69f8169e03c56a653d42ea7eaa5cb82e0e2a8db1",
 ]
 license = "ISC"
 requires-python = ">=3.12"
